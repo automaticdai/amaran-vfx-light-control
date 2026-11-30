@@ -10,6 +10,7 @@ Docs: https://tools.sidus.link/openapi/en/docs/usage
     python amaran.py rgb all 255 0 128
     python amaran.py intensity all 750          # 0..1000 (= 0..100.0 %)
     python amaran.py effect all lightning
+    python amaran.py cycle all --period 6       # synchronised RGB rainbow, Ctrl+C to stop
     python amaran.py off all
 
 TARGET is a node_id, a light or group name (case-insensitive), or `all`. `all`
@@ -27,6 +28,7 @@ WSL, the Windows host as well.
 import argparse
 import asyncio
 import base64
+import colorsys
 import itertools
 import json
 import os
@@ -293,6 +295,84 @@ async def apply(c, node_ids, action, args):
     return failed
 
 
+async def save_states(c, node_ids):
+    """Return {node_id: (sleep, cct)} so lights can be put back afterwards."""
+    states = await asyncio.gather(*(asyncio.gather(c.request("get_sleep", n),
+                                                   c.request("get_cct", n)) for n in node_ids))
+    return {n: tuple(s) for n, s in zip(node_ids, states)}
+
+
+async def restore_states(c, saved, group=None):
+    """Put lights back in CCT mode with their saved values.
+
+    The API cannot report which mode (CCT/HSI/RGB/effect) was active, so lights
+    always end up in CCT mode. If `group` is given and every light had the same
+    state, it is restored through the group, which also resyncs the group's own
+    state (amaran Desktop tracks it separately from its members).
+    """
+    def cct_args(cct):
+        return {k: cct[k] for k in ("cct", "intensity", "gm") if k in cct}
+
+    states = list(saved.values())
+    if group and states and all(st == states[0] for st in states):
+        targets = {group: states[0]}
+    else:
+        targets = saved
+
+    async def restore(node, sleep, cct):
+        await c.request("set_cct", node, cct_args(cct))
+        await asyncio.sleep(0.25)  # a light handles one request per 200 ms
+        await c.request("set_sleep", node, {"sleep": sleep})
+
+    await asyncio.gather(*(restore(n, *st) for n, st in targets.items()))
+
+
+async def rgb_cycle(c, node_ids, period, step, intensity=None, duration=None):
+    """Sweep every node round the colour wheel in lockstep using set_rgb.
+
+    Each step sends the same colour to all targets at once; with a group target
+    that is a single request, so every light in the group changes together.
+    Steps are scheduled against a fixed clock so the cycle does not drift.
+    Returns (steps sent, failed requests).
+    """
+    start = time.monotonic()
+    sent = failed = 0
+    while duration is None or time.monotonic() - start < duration:
+        hue = ((time.monotonic() - start) / period) % 1.0
+        r, g, b = (round(v * 255) for v in colorsys.hsv_to_rgb(hue, 1.0, 1.0))
+        args = {"r": r, "g": g, "b": b}
+        if intensity is not None:
+            args["intensity"] = intensity
+        results = await asyncio.gather(*(c.request("set_rgb", n, args) for n in node_ids),
+                                       return_exceptions=True)
+        failed += sum(isinstance(res, Exception) for res in results)
+        sent += 1
+        await asyncio.sleep(max(0.0, start + sent * step - time.monotonic()))
+    return sent, failed
+
+
+async def run_cycle(c, a):
+    node_ids = await resolve_target(c, a.target)
+    fixture_ids = [f["node_id"] for f in await c.request("get_fixture_list")]
+    groups = [n for n in node_ids if n not in fixture_ids]
+    # Group members can't be listed through the API, so when a group is the
+    # target, save every fixture: restoring an untouched light is harmless.
+    to_save = fixture_ids if groups else node_ids
+    saved = await save_states(c, to_save)
+    how = "in one request per step" if len(node_ids) == 1 else f"to {len(node_ids)} lights per step"
+    length = f"for {a.duration:g} s" if a.duration else "until Ctrl+C"
+    print(f"RGB cycle: {a.period:g} s per loop, a step every {a.step:g} s, {how}, {length}")
+    sent = failed = 0
+    try:
+        await asyncio.gather(*(c.request("set_sleep", n, {"sleep": False}) for n in node_ids))
+        sent, failed = await rgb_cycle(c, node_ids, a.period, a.step, a.intensity, a.duration)
+    finally:
+        print(f"\nStopped. Restoring {len(saved)} lights.")
+        await restore_states(c, saved, groups[0] if len(groups) == 1 else None)
+    print(f"Sent {sent} steps, {failed} failed requests.")
+    return 1 if failed else 0
+
+
 def build_command(a):
     """Return (action, args) for the parsed CLI arguments."""
     def with_intensity(d):
@@ -336,6 +416,8 @@ async def run(a, key):
                 print(f"\nRegistered {n_fix} lights and {len(nodes) - n_fix} groups "
                       f"in {REGISTRY_FILE.name}")
             return 0
+        if a.command == "cycle":
+            return await run_cycle(c, a)
         node_ids = await resolve_target(c, a.target)
         action, args = build_command(a)
         return 1 if await apply(c, node_ids, action, args) else 0
@@ -391,8 +473,19 @@ def main():
         sp.add_argument(ch, type=range_int(0, 255))
     intensity_opt(sp)
     cmd("effect", "start a built-in effect (see get_system_effect_list)").add_argument("effect")
+    sp = cmd("cycle", "cycle colours round the RGB wheel in sync, then restore the lights")
+    sp.add_argument("--period", type=float, default=10.0, help="seconds per full loop (default 10)")
+    sp.add_argument("--step", type=float, default=0.25,
+                    help="seconds between colour updates, at least 0.2 (default 0.25)")
+    sp.add_argument("--duration", type=float, help="stop after this many seconds (default: Ctrl+C)")
+    intensity_opt(sp)
 
     a = p.parse_args()
+    if a.command == "cycle":
+        if a.step < 0.2:
+            p.error("--step must be at least 0.2: a light handles one request per 200 ms")
+        if a.period <= 0:
+            p.error("--period must be positive")
     key = load_key(a.key)
     validate_key(key)
     try:
@@ -403,6 +496,8 @@ def main():
         sys.exit(f"Connection closed by server: {e}")
     except asyncio.TimeoutError:
         sys.exit("Timed out waiting for amaran Desktop.")
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 if __name__ == "__main__":

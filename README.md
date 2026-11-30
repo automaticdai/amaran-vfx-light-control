@@ -81,6 +81,24 @@ python3 amaran.py effect all lightning               # built-in effect
 keeps its current brightness. Run `python3 amaran.py <command> -h` for each
 command's options, and `-v` to print every message sent and received.
 
+### Example: synchronised RGB cycling
+
+`cycle` sweeps the lights round the colour wheel together:
+
+```bash
+python3 amaran.py cycle all                                # 10 s per loop, until Ctrl+C
+python3 amaran.py cycle all --period 4 --intensity 300     # faster, at 30% brightness
+python3 amaran.py cycle all --period 6 --duration 60       # stop after one minute
+python3 amaran.py cycle "amaran Ace 25c #3" --period 2     # a single light
+```
+
+Each step sends one `set_rgb` colour to every target at the same moment. With
+the "All" group that is a single request, so the lights stay in lockstep. Steps
+follow a fixed clock, so the loop does not drift over time. The default step is
+0.25 s (`--step`, minimum 0.2) because a light handles at most one request every
+200 ms. When the cycle ends or you press Ctrl+C, the lights are restored to
+their earlier on/off state, colour temperature and brightness, in CCT mode.
+
 ### Controlling all lights at once
 
 The target `all` uses a group named "All" if amaran Desktop has one. Then one
