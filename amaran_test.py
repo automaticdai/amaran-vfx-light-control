@@ -13,17 +13,15 @@ The API secret key is read from --key, $AMARAN_API_KEY, or a .env file.
 
 import argparse
 import asyncio
-import base64
 import json
-import os
 import sys
 import time
-from pathlib import Path
 
 import websockets
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-PROTOCOL_VERSION = 2
+from amaran import (PROTOCOL_VERSION, ApiError, Client, candidate_hosts, connect,
+                    generate_token, load_key, validate_key)
+
 CLIENT_ID = "amaran_test"
 # A device handles at most one request per 200 ms; later requests inside that
 # window replace earlier ones, so writes are spaced out before reading back.
@@ -32,82 +30,6 @@ DEVICE_SETTLE_S = 0.3
 ERR_INVALID_TOKEN = 2001
 ERR_TOKEN_EXPIRED = 2002
 ERR_NODE_NOT_FOUND = 3001
-
-
-def generate_token(secret_key: str, timestamp: int | None = None) -> str:
-    """base64(iv[12] + tag[16] + AES-256-GCM(unix timestamp)). Valid for 10 s."""
-    iv = os.urandom(12)
-    now = int(time.time()) if timestamp is None else timestamp
-    sealed = AESGCM(base64.b64decode(secret_key)).encrypt(iv, str(now).encode(), None)
-    ciphertext, tag = sealed[:-16], sealed[-16:]
-    return base64.b64encode(iv + tag + ciphertext).decode()
-
-
-class ApiError(Exception):
-    def __init__(self, code, message, action):
-        super().__init__(f"{action}: code {code} ({message})")
-        self.code = code
-
-
-class Client:
-    def __init__(self, ws, secret_key, timeout, verbose):
-        self.ws = ws
-        self.secret_key = secret_key
-        self.timeout = timeout
-        self.verbose = verbose
-        self.events = []
-        self._next_id = 0
-
-    async def request(self, action, node_id=None, args=None, token=None):
-        """Send one request and return the response's `data`. Raises ApiError."""
-        self._next_id += 1
-        request_id = self._next_id
-        msg = {
-            "version": PROTOCOL_VERSION,
-            "type": "request",
-            "client_id": CLIENT_ID,
-            "request_id": request_id,
-            "action": action,
-            # A fresh token is needed per request: tokens expire after 10 s.
-            "token": token or generate_token(self.secret_key),
-        }
-        if node_id is not None:
-            msg["node_id"] = node_id
-        if args is not None:
-            msg["args"] = args
-        if self.verbose:
-            print(f"    -> {json.dumps({k: v for k, v in msg.items() if k != 'token'})}")
-        await self.ws.send(json.dumps(msg))
-        resp = await asyncio.wait_for(self._wait_response(request_id), self.timeout)
-        if resp.get("code") != 0:
-            raise ApiError(resp.get("code"), resp.get("message"), action)
-        return resp.get("data")
-
-    async def _wait_response(self, request_id):
-        # Events are pushed on the same socket, interleaved with responses.
-        while True:
-            msg = json.loads(await self.ws.recv())
-            if self.verbose:
-                print(f"    <- {json.dumps(msg, ensure_ascii=False)}")
-            if msg.get("type") == "event":
-                self.events.append(msg)
-            elif msg.get("type") == "response":
-                # Error responses omit the top-level request_id and instead echo
-                # the original request under "request".
-                rid = msg.get("request_id", (msg.get("request") or {}).get("request_id"))
-                if rid == request_id:
-                    return msg
-
-    async def drain_events(self, duration):
-        """Collect events that arrive during `duration` seconds."""
-        deadline = time.monotonic() + duration
-        while (remaining := deadline - time.monotonic()) > 0:
-            try:
-                msg = json.loads(await asyncio.wait_for(self.ws.recv(), remaining))
-            except asyncio.TimeoutError:
-                break
-            if msg.get("type") == "event":
-                self.events.append(msg)
 
 
 class Results:
@@ -320,26 +242,12 @@ async def test_node_write(c, r, node, config, effects):
             r.fail("restore saved state", str(e))
 
 
-def load_key(cli_key):
-    if cli_key:
-        return cli_key
-    if os.environ.get("AMARAN_API_KEY"):
-        return os.environ["AMARAN_API_KEY"]
-    env_file = Path(__file__).with_name(".env")
-    if env_file.is_file():
-        for line in env_file.read_text().splitlines():
-            name, sep, value = line.strip().partition("=")
-            if sep and name.strip() == "AMARAN_API_KEY":
-                return value.strip().strip("'\"")
-    return None
-
-
 async def run(args, key):
-    uri = f"ws://{args.host}:{args.port}"
-    print(f"Connecting to {uri}")
+    ws, uri = await connect(candidate_hosts(args.host), args.port, args.timeout)
+    print(f"Connected to {uri}")
     r = Results()
-    async with websockets.connect(uri, open_timeout=args.timeout) as ws:
-        c = Client(ws, key, args.timeout, args.verbose)
+    c = Client(ws, key, args.timeout, args.verbose, client_id=CLIENT_ID)
+    try:
         devices, fixtures = await test_global(c, r)
         await test_errors(c, r)
 
@@ -354,6 +262,9 @@ async def run(args, key):
                 await test_node_write(c, r, node, config, effects)
             else:
                 r.skip("node control tests", "pass --write to change light state")
+    finally:
+        await c.close()
+        await ws.close()
 
     print(f"\n{r.passed} passed, {r.failed} failed, {r.skipped} skipped")
     return 1 if r.failed else 0
@@ -361,7 +272,7 @@ async def run(args, key):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", help="amaran Desktop host (default: $AMARAN_HOST, .env, or auto)")
     p.add_argument("--port", type=int, default=12345)
     p.add_argument("--key", help="API secret key (default: $AMARAN_API_KEY or .env)")
     p.add_argument("--node", help="node_id of the fixture/group to test (default: first fixture)")
@@ -372,18 +283,12 @@ def main():
     args = p.parse_args()
 
     key = load_key(args.key)
-    if not key:
-        sys.exit("No API key. Pass --key, set AMARAN_API_KEY, or put AMARAN_API_KEY=... in .env")
-    try:
-        if len(base64.b64decode(key, validate=True)) != 32:
-            raise ValueError
-    except ValueError:
-        sys.exit("API key must be base64 that decodes to 32 bytes (AES-256).")
+    validate_key(key)
 
     try:
         sys.exit(asyncio.run(run(args, key)))
-    except (OSError, asyncio.TimeoutError) as e:
-        sys.exit(f"Could not connect to ws://{args.host}:{args.port} ({e}). Is amaran Desktop running?")
+    except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+        sys.exit(f"Could not connect to amaran Desktop ({e}). Is it running? Try --host.")
     except websockets.ConnectionClosed as e:
         sys.exit(f"Connection closed by server: {e}")
 
