@@ -7,7 +7,8 @@ amaran Desktop must be running; it listens on ws://<host>:12345.
 The API secret key is read from --key, $AMARAN_API_KEY, or a .env file.
 
     python amaran_test.py                 # read-only tests
-    python amaran_test.py --write         # also change light state (restored afterwards)
+    python amaran_test.py --write         # also control every light, one by one and
+                                          # all at once (state is restored afterwards)
     python amaran_test.py --node 05010-ccdde1 --write
 """
 
@@ -242,6 +243,89 @@ async def test_node_write(c, r, node, config, effects):
             r.fail("restore saved state", str(e))
 
 
+async def read_state(c, node):
+    sleep, cct = await asyncio.gather(c.request("get_sleep", node), c.request("get_cct", node))
+    return sleep, cct
+
+
+async def test_all_at_once(c, r, devices, fixtures):
+    """Change every fixture with one command and check each one follows."""
+    fixture_ids = [f["node_id"] for f in fixtures]
+    group = next((d["node_id"] for d in devices
+                  if d["node_id"] not in fixture_ids and (d.get("name") or "").lower() == "all"),
+                 None)
+    how = f"via group 'All' ({group})" if group else "fanned out to every fixture concurrently"
+    print(f"\n[all {len(fixture_ids)} lights at once, {how}]")
+
+    try:
+        saved = dict(zip(fixture_ids,
+                         await asyncio.gather(*(read_state(c, n) for n in fixture_ids))))
+    except (ApiError, asyncio.TimeoutError) as e:
+        r.fail("save state of every light", f"{e}; skipping so nothing is left changed")
+        return
+    for n, (sleep, cct) in saved.items():
+        print(f"  saved {n}: sleep={sleep} cct={short(cct)}")
+
+    async def send_all(action, args=None):
+        targets = [group] if group else fixture_ids
+        await asyncio.gather(*(c.request(action, t, args) for t in targets))
+        await asyncio.sleep(DEVICE_SETTLE_S)
+
+    async def step(name, action, args, read, validate):
+        try:
+            await send_all(action, args)
+            values = await asyncio.gather(*(c.request(read, n) for n in fixture_ids))
+        except (ApiError, asyncio.TimeoutError) as e:
+            r.fail(name, str(e) or "timed out")
+            return
+        wrong = {n: v for n, v in zip(fixture_ids, values) if validate(v)}
+        if wrong:
+            r.fail(name, f"{len(wrong)}/{len(fixture_ids)} lights did not follow: {short(wrong)}")
+        else:
+            r.ok(name, f"all {len(fixture_ids)} lights read back {short(values[0])}")
+
+    try:
+        await step("all on", "set_sleep", {"sleep": False}, "get_sleep", equals(False))
+        await step("all set_cct 4000 @ 40%", "set_cct", {"cct": 4000, "intensity": 400},
+                   "get_cct", contains({"cct": 4000, "intensity": 400}))
+        await step("all set_intensity 600", "set_intensity", {"intensity": 600},
+                   "get_intensity", equals(600))
+        hsi = {"hue": 200, "sat": 90, "intensity": 300}
+        await step("all set_hsi", "set_hsi", hsi, "get_hsi", contains(hsi))
+        rgb = {"r": 0, "g": 255, "b": 64}
+        await step("all set_rgb", "set_rgb", rgb, "get_rgb", contains(rgb))
+        await step("all off", "set_sleep", {"sleep": True}, "get_sleep", equals(True))
+        await step("all on again", "set_sleep", {"sleep": False}, "get_sleep", equals(False))
+    finally:
+        print("  restoring every light")
+        try:
+            states = list(saved.values())
+            if group and all(s == states[0] for s in states):
+                # Restoring through the group also resyncs the group's own state,
+                # which amaran Desktop tracks separately from its members.
+                sleep, cct = states[0]
+                await send_all("set_cct", {k: cct[k] for k in ("cct", "intensity", "gm") if k in cct})
+                await send_all("set_sleep", {"sleep": sleep})
+            else:
+                async def restore(n, sleep, cct):
+                    await c.request("set_cct", n, {k: cct[k] for k in ("cct", "intensity", "gm")
+                                                   if k in cct})
+                    await asyncio.sleep(DEVICE_SETTLE_S)
+                    await c.request("set_sleep", n, {"sleep": sleep})
+
+                await asyncio.gather(*(restore(n, *s) for n, s in saved.items()))
+                await asyncio.sleep(DEVICE_SETTLE_S)
+            after = dict(zip(fixture_ids,
+                             await asyncio.gather(*(read_state(c, n) for n in fixture_ids))))
+            changed = {n: after[n] for n in fixture_ids if after[n] != saved[n]}
+            if changed:
+                r.fail("restore every light", f"not restored: {short(changed)}")
+            else:
+                r.ok("restore every light")
+        except (ApiError, asyncio.TimeoutError, websockets.ConnectionClosed) as e:
+            r.fail("restore every light", str(e))
+
+
 async def run(args, key):
     ws, uri = await connect(candidate_hosts(args.host), args.port, args.timeout)
     print(f"Connected to {uri}")
@@ -251,17 +335,26 @@ async def run(args, key):
         devices, fixtures = await test_global(c, r)
         await test_errors(c, r)
 
-        node = args.node or (fixtures[0]["node_id"] if fixtures else None)
-        if node is None:
+        nodes = [args.node] if args.node else [f["node_id"] for f in fixtures]
+        if not nodes:
             r.skip("node tests", "no fixtures found in amaran Desktop; pass --node to force one")
-        else:
-            names = {d["node_id"]: d.get("name") for d in devices + fixtures}
-            print(f"\nUsing node {node} ({names.get(node, 'unknown name')})")
+        names = {d["node_id"]: d.get("name") for d in devices + fixtures}
+        for node in nodes:
+            print(f"\n=== {node} ({names.get(node, 'unknown name')}) ===")
             config, effects = await test_node_read(c, r, node)
             if args.write:
                 await test_node_write(c, r, node, config, effects)
             else:
                 r.skip("node control tests", "pass --write to change light state")
+
+        if not args.write:
+            r.skip("all-lights-at-once tests", "pass --write to change light state")
+        elif args.node:
+            r.skip("all-lights-at-once tests", "--node limits the run to one node")
+        elif len(fixtures) < 2:
+            r.skip("all-lights-at-once tests", "fewer than two fixtures")
+        else:
+            await test_all_at_once(c, r, devices, fixtures)
     finally:
         await c.close()
         await ws.close()
@@ -275,7 +368,7 @@ def main():
     p.add_argument("--host", help="amaran Desktop host (default: $AMARAN_HOST, .env, or auto)")
     p.add_argument("--port", type=int, default=12345)
     p.add_argument("--key", help="API secret key (default: $AMARAN_API_KEY or .env)")
-    p.add_argument("--node", help="node_id of the fixture/group to test (default: first fixture)")
+    p.add_argument("--node", help="only test this fixture/group node_id (default: every fixture)")
     p.add_argument("--write", action="store_true",
                    help="also run tests that change light state (state is restored afterwards)")
     p.add_argument("--timeout", type=float, default=5.0, help="seconds to wait per response")
