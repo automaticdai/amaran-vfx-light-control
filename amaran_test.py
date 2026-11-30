@@ -91,8 +91,12 @@ class Client:
                 print(f"    <- {json.dumps(msg, ensure_ascii=False)}")
             if msg.get("type") == "event":
                 self.events.append(msg)
-            elif msg.get("type") == "response" and msg.get("request_id") == request_id:
-                return msg
+            elif msg.get("type") == "response":
+                # Error responses omit the top-level request_id and instead echo
+                # the original request under "request".
+                rid = msg.get("request_id", (msg.get("request") or {}).get("request_id"))
+                if rid == request_id:
+                    return msg
 
     async def drain_events(self, duration):
         """Collect events that arrive during `duration` seconds."""
